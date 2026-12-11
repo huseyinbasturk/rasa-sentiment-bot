@@ -8,9 +8,7 @@ from rasa.engine.storage.resource import Resource
 from rasa.engine.storage.storage import ModelStorage
 from rasa.shared.nlu.training_data.message import Message
 from rasa.shared.nlu.training_data.training_data import TrainingData
-from rasa.nlu.tokenizers.tokenizer import Token
 from rasa.shared.nlu.constants import ENTITIES, TEXT
-#from rasa.nlu.utils.spacy_utils import SpacyModel, SpacyNLP
 from rasa.nlu.extractors.extractor import EntityExtractorMixin
 
 import os
@@ -19,32 +17,44 @@ from nltk.sentiment.vader import SentimentIntensityAnalyzer
 
 import logging
 
-# TODO: Correctly register your component with its type
+logger = logging.getLogger(__name__)
+
+
 @DefaultV1Recipe.register(
-    [DefaultV1Recipe.ComponentType.ENTITY_EXTRACTOR], is_trainable=False, #model_from = "SpacyNLP",
+    [DefaultV1Recipe.ComponentType.ENTITY_EXTRACTOR], is_trainable=False,
 )
 class SentimentAnalyzer(GraphComponent, EntityExtractorMixin):
-    """Sentiment Analyzer which uses Vader."""
-    
+    """Sentiment Analyzer which uses Vader.
+
+    Changes compared to the original version:
+    - the label is derived from VADER's compound score (-1 .. +1) and a
+      threshold, instead of the largest of the pos/neu/neg proportions
+      (neutral words made almost every sentence "neu");
+    - a small hotel-domain lexicon extends VADER (e.g. "slow", "overpriced");
+    - the analyzer is created once, and errors are logged instead of hidden.
+    """
+
     def __init__(self, config: Dict[Text, Any]) -> None:
         """Initialize Sentiment Analyzer."""
-        self._config = config
-    
-    #@classmethod
-    #def required_components(cls) -> List[Type]:
-    #    """Components that should be included in the pipeline before this component."""
-    #    return [SpacyNLP]
+        self._config = {**self.get_default_config(), **(config or {})}
+        self._analyzer = None
 
     @staticmethod
     def get_default_config() -> Dict[Text, Any]:
         """The component's default config (see parent class for full docstring)."""
         return {
-            # by default all dimensions recognized by spacy are returned
-            # dimensions can be configured to contain an array of strings
-            # with the names of the dimensions to filter for
-            "dimensions": None
+            # |compound| below this value is labelled "neu"
+            "threshold": 0.15,
+            # words VADER does not know (or scores differently) in a hotel context
+            "lexicon": {
+                "slow": -1.5, "long": -0.8, "overpriced": -1.8, "noisy": -1.2,
+                "dirty": -1.8, "cold": -0.8, "late": -1.0, "closed": -0.8,
+                "smelled": -1.0, "damaged": -1.5, "limited": -1.2,
+                "spotless": 2.0, "modern": 1.2,
+                "okay": 0.0, "ok": 0.0, "average": 0.0,
+            },
         }
-    
+
     @classmethod
     def create(
         cls,
@@ -56,74 +66,43 @@ class SentimentAnalyzer(GraphComponent, EntityExtractorMixin):
         """Creates a new component."""
         return cls(config)
 
-    #@staticmethod
-    #def required_packages() -> List[Text]:
-    #    """Lists required dependencies (see parent class for full docstring)."""
-    #    return ["spacy"]
-
-
     def train(self, training_data: TrainingData) -> Resource:
-       """Not needed, because the the model is pretrained"""
-        
+        """Not needed, because the model is pretrained"""
 
-    #def process_training_data(self, training_data: TrainingData) -> TrainingData:
-        # TODO: Implement this if your component augments the training data with
-        #       tokens or message features which are used by other components
-        #       during training.
-    #    ...
+    def _get_analyzer(self) -> SentimentIntensityAnalyzer:
+        if self._analyzer is None:
+            nltk.data.path.insert(0, os.path.expanduser("~/nltk_data"))
+            analyzer = SentimentIntensityAnalyzer()
+            analyzer.lexicon.update(self._config.get("lexicon") or {})
+            self._analyzer = analyzer
+        return self._analyzer
 
-    #    return training_data
-
-    @staticmethod
-    def convert_to_rasa(self, value, confidence):
-        """Convert model output into the Rasa NLU compatible output format."""
-        
-        entity = {"value": value,
-                  "confidence": confidence,
-                  "entity": "sentiment",
-                  "extractor": "sentiment_extractor"}
-
-        return entity
-        
-    
     def process(self, messages: List[Message]) -> List[Message]:
-        # TODO: This is the method which Rasa Open Source will call during inference.
-
-        logger = logging.getLogger(__name__)
-        
-        nltk.data.path.insert(0, os.path.expanduser("~/nltk_data"))    
+        threshold = self._config.get("threshold", 0.15)
 
         for message in messages:
-            
             try:
-                
-                sid = SentimentIntensityAnalyzer()
-                txt = message.get(TEXT)
-                res = sid.polarity_scores(txt)
+                analyzer = self._get_analyzer()
+                compound = analyzer.polarity_scores(message.get(TEXT) or "")["compound"]
 
-                # vader returns four polarity scores: positive, negative, neutral and compound
-                # we will remove compound polarity for the sake of simplicity
-                res.pop("compound")
+                if compound >= threshold:
+                    label, confidence = "pos", compound
+                elif compound <= -threshold:
+                    label, confidence = "neg", -compound
+                else:
+                    label, confidence = "neu", 1 - abs(compound)
 
-                key, value = max(res.items(), key=lambda x: x[1])
-
-                entities = [
-                {
+                entity = {
                     "entity": "sentiment",
                     "extractor": "sentiment_extractor",
-                    "value": key,
-                    "confidence": value
+                    "value": label,
+                    "confidence": round(confidence, 3),
                 }
-
-                ]
                 message.set(
-                    "entities", entities, add_to_output=True)
-                
+                    ENTITIES, message.get(ENTITIES, []) + [entity], add_to_output=True
+                )
                 logger.info(message.data)
-            except:
-                logger.info(message.data)
-        
+            except Exception:
+                logger.exception("Sentiment analysis failed")
+
         return messages
-    
-#    def process(self, message: Message, **kwargs: Any) -> None:
-#        print(message.data["text"])
